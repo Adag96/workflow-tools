@@ -162,3 +162,10 @@ Each lesson follows this structure:
 - **What happened**: Asana (and any app added since Feb 2025) showed no icon in the spaces strip. `icon_map_fn.sh` mapped it to `:asana:`, but `~/Library/Fonts/sketchybar-app-font.ttf` was a Feb 2025 build with 310 glyphs vs. 707 SVGs in the synced repo.
 - **Root cause**: The font is built per machine — `dist/` is gitignored and the TTF installs to `~/Library/Fonts`. The Nov 4 upstream sync (v3.0.20) was built on one machine; pulling on the MacBook brought the new SVGs and icon map but not the font, so new ligatures had no glyph to render.
 - **Rule**: After pulling any app-font change onto a machine (or adding a new SVG), run `pnpm run build:install ../plugins/icon_map_fn.sh` from `sketchybar/sketchybar-app-font`, then `sketchybar --reload`. If one app icon is missing while its map entry exists, check the installed TTF's date first.
+
+### yabai rules don't apply to windows that already exist
+- **Date**: 2026-11-27
+- **Category**: Yabai
+- **What happened**: Blitzit got tiled again despite its `manage=off` rule. Blitzit is a login item and launched 18s before yabai, so its window already existed when yabairc ran.
+- **Root cause**: `yabai -m rule --add` only affects windows created after the rule is added.
+- **Rule**: yabairc runs `yabai -m rule --apply` (no args = all rules) right after the rule block. Any new rule added above it covers windows already open at startup.

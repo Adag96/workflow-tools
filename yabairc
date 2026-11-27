@@ -42,7 +42,10 @@ yabai -m rule --add app='^UAD Meter & Control Panel$' manage=off
 
 # Force-manage apps with non-standard accessibility roles
 yabai -m rule --add app="^Adobe Premiere" manage=on
-yabai -m rule --apply app="^Adobe Premiere" manage=on
+
+# Rules only affect windows created after --add; apply them to windows already
+# open when yabai starts (login items like Blitzit launch before yabai)
+yabai -m rule --apply
 
 # Tell Yabai about SketchyBar (44px top bar)
 yabai -m config external_bar all:44:0
