@@ -24,19 +24,29 @@ is_button() { case " $BUTTONS " in *" $1 "*) return 0 ;; esac; return 1; }
 expanded()  { [ "$(sketchybar --query media.play | jq -r '.icon.width')" -gt 0 ] 2>/dev/null; }
 cancel_watch() { [ -f "$WATCH" ] && kill "$(cat "$WATCH")" 2>/dev/null; rm -f "$WATCH"; }
 
-# Is the mouse inside the media pill on any display? (global coords, top-left origin)
-cursor_in_pill() {
+# Which display's media pill is the mouse inside? Prints its bounding_rects key
+# ("display-N", N = sketchybar arrangement-id), or nothing. Global coords, top-left origin.
+cursor_display() {
   local boxes pos
-  boxes=$(sketchybar --query media_bracket | jq -r '.bounding_rects[] | [.origin[0], .origin[0] + .size[0], .origin[1], .origin[1] + .size[1]] | @tsv')
+  boxes=$(sketchybar --query media_bracket | jq -r '.bounding_rects | to_entries[] | [.value.origin[0], .value.origin[0] + .value.size[0], .value.origin[1], .value.origin[1] + .value.size[1], .key] | @tsv')
   # osascript can hang on stalled Apple Events: alarm-killed after 2s (→ treated as outside)
   pos=$(perl -e 'alarm 2; exec @ARGV' osascript -l JavaScript -e \
     'ObjC.import("AppKit"); var p = $.NSEvent.mouseLocation;
      var h = $.NSScreen.screens.objectAtIndex(0).frame.size.height;
      Math.round(p.x) + " " + Math.round(h - p.y)' 2>/dev/null)
-  [ -n "$pos" ] || return 1
+  [ -n "$pos" ] || return 0
   echo "$boxes" | awk -v p="$pos" 'BEGIN { split(p, m, " ") }
-    m[1] >= $1 && m[1] <= $2 && m[2] >= $3 && m[2] <= $4 { hit = 1 }
-    END { exit !hit }'
+    m[1] >= $1 && m[1] <= $2 && m[2] >= $3 && m[2] <= $4 { print $5; exit }'
+}
+cursor_in_pill() { [ -n "$(cursor_display)" ]; }
+
+# Compact widget (built-in display): hovering also opens the song / artist popup.
+# BUILTIN comes from plugins/media_layout.sh; empty = no compact display.
+BUILTIN=$(sed -n 's/^BUILTIN=//p' /tmp/sketchybar_media_layout 2>/dev/null)
+maybe_open_popup() {
+  [ -n "$BUILTIN" ] || return
+  [ "$(sketchybar --query media.anchor | jq -r '.popup.drawing')" = on ] && return
+  [ "$(cursor_display)" = "display-$BUILTIN" ] && sketchybar --set media.anchor popup.drawing=on
 }
 
 state_args() {   # $1 = expanded|collapsed → one sketchybar argument list for everything
@@ -46,6 +56,7 @@ state_args() {   # $1 = expanded|collapsed → one sketchybar argument list for 
     for b in $EQ_BARS; do a+=(--set $b drawing=off); done
   else
     for b in $BUTTONS; do a+=(--set $b icon.width=0 icon.padding_right=0 icon.color=$CLEAR background.drawing=off); done
+    a+=(--set media.anchor popup.drawing=off)
     # Bars only come back if the widget itself is showing (else they'd float on their own)
     if [ "$(sketchybar --query media_bracket | jq -r '.geometry.drawing')" = on ]; then
       for b in $EQ_BARS; do a+=(--set $b drawing=on); done
@@ -63,6 +74,7 @@ case "$SENDER" in
       sketchybar --animate tanh $STRETCH $(state_args expanded)
     fi
     is_button "$NAME" && sketchybar --set "$NAME" background.drawing=on
+    maybe_open_popup
     ;;
   mouse.exited)
     is_button "$NAME" && sketchybar --set "$NAME" background.drawing=off

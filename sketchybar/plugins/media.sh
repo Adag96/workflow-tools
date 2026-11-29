@@ -13,7 +13,7 @@ command -v media-control >/dev/null 2>&1 || exit 0   # not installed: widget sta
 echo $$ > /tmp/sketchybar_media_watcher.pid           # items/media.sh kills this + children on reload
 rm -f /tmp/sketchybar_media_art_*                     # artwork left by a previous (killed) watcher
 
-ITEMS="media_gap media_start media.app media.title media.artist media.eq.1 media.eq.2 media.eq.3 media.eq.4 media.prev media.play media.next media_end media_bracket"
+ITEMS="media_gap media_start media.app media.title media.artist media.eq.1 media.eq.2 media.eq.3 media.eq.4 media.prev media.play media.next media_end media.anchor media_bracket"
 HIDE_DELAY=300                                # seconds a paused widget lingers (5 min: stays through normal pauses)
 HIDE_PID=/tmp/sketchybar_media_hide.pid
 ICON_PLAY="􀊄"                                 # play.fill
@@ -47,9 +47,17 @@ show_app_icon() {  # $1 = app name
                    background.drawing=off
 }
 
+LAYOUT=/tmp/sketchybar_media_layout          # written by media_layout.sh
+# Song / artist show inline only if some display gets the full widget (FULL non-empty)
+inline_text() { grep -q '^FULL=.' "$LAYOUT" 2>/dev/null; }
 set_drawing() {
-  local args=() item
-  for item in $ITEMS; do args+=(--set "$item" drawing="$1"); done
+  local args=() item state
+  for item in $ITEMS; do
+    state=$1
+    case $item in media.title|media.artist) inline_text || state=off ;; esac
+    args+=(--set "$item" drawing="$state")
+  done
+  [ "$1" = off ] && args+=(--set media.anchor popup.drawing=off)
   sketchybar "${args[@]}"
 }
 cancel_hide() {
@@ -103,13 +111,17 @@ media-control stream --no-diff --debounce=250 2>/dev/null | while IFS= read -r l
     show_app_icon "$APP"; LAST_KEY=""
   fi
 
-  # Artist sits PADDING_S after the song; with no artist it collapses to nothing
+  # Artist sits PADDING_S after the song; with no artist it collapses to nothing.
+  # The compact widget's hover popup mirrors both (same call, so they never diverge).
   if [ -n "$artist" ]; then artist_set=(label="$artist" padding_left=${PADDING_S:-6})
   else artist_set=(label="" padding_left=0); fi
+  text_set=(--set media.title label="$title" --set media.artist "${artist_set[@]}"
+            --set media.popup.title label="$title"
+            --set media.popup.artist label="$artist" drawing=$([ -n "$artist" ] && echo on || echo off))
 
   if [ "$playing" = "true" ]; then
     cancel_hide
-    sketchybar --set media.title label="$title" --set media.artist "${artist_set[@]}" \
+    sketchybar "${text_set[@]}" \
                --set media.play icon="$ICON_PAUSE" || exit 0
     expanded || "$CONFIG_DIR/plugins/media_eq.sh" start
     if [ "$VISIBLE" = 0 ]; then
@@ -120,7 +132,7 @@ media-control stream --no-diff --debounce=250 2>/dev/null | while IFS= read -r l
     fi
     VISIBLE=1
   else
-    sketchybar --set media.title label="$title" --set media.artist "${artist_set[@]}" \
+    sketchybar "${text_set[@]}" \
                --set media.play icon="$ICON_PLAY" || exit 0
     "$CONFIG_DIR/plugins/media_eq.sh" stop
     # Only a widget that's showing lingers; a paused track at startup stays hidden

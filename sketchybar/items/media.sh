@@ -5,19 +5,16 @@
 # artist (styled apart, no separator), and prev / play-pause / next. Hidden unless
 # something is playing; plugins/media.sh (a long-running watcher) drives it.
 
-# Get the machine name
-MACHINE_NAME=$(scutil --get ComputerName)
+# Compact on the MacBook's built-in display (artwork + equalizer only; song / artist in
+# a hover popup) — plugins/media_layout.sh decides which displays show them inline.
 
-# Characters shown before the song / artist start scrolling
-if [[ "$MACHINE_NAME" == *"Studio"* ]]; then
-    TITLE_CHARS=22; ARTIST_CHARS=16
-else
-    TITLE_CHARS=16; ARTIST_CHARS=12  # MacBook Pro
-fi
+# Characters shown before the song / artist start scrolling (inline / in the popup)
+TITLE_CHARS=22; ARTIST_CHARS=16
+POPUP_TITLE_CHARS=28; POPUP_ARTIST_CHARS=24
 
 EQ_BAR_WIDTH=3                 # equalizer bar width (px)
 
-MEDIA_ITEMS="media_gap media_start media.app media.title media.artist media.eq.1 media.eq.2 media.eq.3 media.eq.4 media.prev media.play media.next media_end"
+MEDIA_ITEMS="media_gap media_start media.app media.title media.artist media.eq.1 media.eq.2 media.eq.3 media.eq.4 media.prev media.play media.next media_end media.anchor"
 
 # Right-side items are added right-to-left: gap to the right pill first, then the
 # pill's contents from its right end to its left end.
@@ -25,6 +22,28 @@ sketchybar --add item media_gap right \
            --set media_gap width=$PILL_GAP padding_left=0 padding_right=0 \
                            icon.drawing=off label.drawing=off background.drawing=off
 pill_edge media_end right
+
+# Host of the compact widget's song / artist popup: a zero-width item at the pill's right
+# end (fixed while the pill grows leftward), associated only with the built-in display so
+# the popup can't open on another screen. Opened on hover by plugins/media_hover.sh.
+sketchybar --add item media.anchor right \
+           --set media.anchor width=0 padding_left=0 padding_right=0 \
+                 icon.drawing=off label.drawing=off background.drawing=off \
+                 popup.align=right popup.height=24 \
+                 popup.background.drawing=on popup.background.color=$PILL_COLOR_4 \
+                 popup.background.corner_radius=$MENU_RADIUS
+popup_row=(
+  icon.drawing=off
+  label.color=$RIGHT_TEXT_COLOR
+  scroll_texts=on
+  padding_left=$ITEM_PAD
+  padding_right=$ITEM_PAD
+)
+sketchybar --add item media.popup.title popup.media.anchor \
+           --set media.popup.title "${popup_row[@]}" label.max_chars=$POPUP_TITLE_CHARS \
+           --add item media.popup.artist popup.media.anchor \
+           --set media.popup.artist "${popup_row[@]}" label.max_chars=$POPUP_ARTIST_CHARS \
+                 label.font="$TEXT_FONT:Regular:$FONT_SIZE_SECONDARY.0"
 
 # Controls: touching 26px circles (hover = a circle, the last one concentric with the
 # pill's rounded end). Play/pause is the primary action, so prev/next are a size down.
@@ -116,6 +135,11 @@ for item in media_start media.app media.title media.artist media.eq.1 media.eq.2
              --subscribe "$item" mouse.entered mouse.exited
 done
 
+# Layout follows the display set (display_change also fires on focus moves between
+# displays; media_layout.sh skips those cheaply)
+sketchybar --set media_gap script="$PLUGIN_DIR/media_layout.sh" \
+           --subscribe media_gap display_change system_woke
+
 # Hidden until something plays
 for item in $MEDIA_ITEMS media_bracket; do sketchybar --set "$item" drawing=off; done
 
@@ -133,4 +157,5 @@ rm -f /tmp/sketchybar_media_eq.pid
 # ...and a pending pause→hide timer, which would otherwise hide the new widget
 [ -f /tmp/sketchybar_media_hide.pid ] && kill "$(cat /tmp/sketchybar_media_hide.pid)" 2>/dev/null
 rm -f /tmp/sketchybar_media_hide.pid
-( "$PLUGIN_DIR/media.sh" >/dev/null 2>&1 & )
+# Layout first: the watcher reads its state when it first shows the widget
+( "$PLUGIN_DIR/media_layout.sh"; exec "$PLUGIN_DIR/media.sh" ) >/dev/null 2>&1 &
