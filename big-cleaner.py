@@ -6,6 +6,7 @@ import sys
 import tty
 import termios
 import re
+import select
 from datetime import datetime
 from collections import defaultdict
 
@@ -73,16 +74,21 @@ def remove_hidden(path):
     except: pass
 
 def getch():
+    """One keypress. An escape sequence (arrows, PageUp, Shift+arrow...) comes back whole,
+    however long it is, and a lone Esc returns straight away - neither may eat the keys after it."""
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     try:
-        tty.setraw(sys.stdin.fileno())
-        ch = sys.stdin.read(1)
-        if ch == '\x1b':
-            ch += sys.stdin.read(2)
+        tty.setraw(fd, termios.TCSADRAIN)   # not the default TCSAFLUSH, which discards keys already typed
+        ch = os.read(fd, 1)
+        if ch == b'\x1b':
+            # The rest of a sequence arrives with the Esc; stop at its final byte (a letter or ~).
+            while len(ch) < 12 and select.select([fd], [], [], 0.03)[0]:
+                ch += os.read(fd, 1)
+                if len(ch) >= 3 and (ch[-1:].isalpha() or ch[-1:] == b'~'): break
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-    return ch
+    return ch.decode(errors='replace')
 
 def print_main_header():
     os.system('clear')
@@ -112,81 +118,352 @@ def format_size(size_bytes):
             return f"{size_bytes:3.2f} {unit}"
         size_bytes /= 1024.0
 
-import math
+import stat
 import time
 
-# File type deletion priority tiers (score out of 35)
-TYPE_SCORES = {}
-for ext in ['.exe', '.msi', '.deb', '.rpm', '.appimage']:
-    TYPE_SCORES[ext] = 35
-for ext in ['.pkg', '.dmg']:
-    TYPE_SCORES[ext] = 30
-for ext in ['.zip', '.rar', '.7z', '.tar.gz', '.tar', '.gz', '.tgz', '.bz2', '.xz']:
-    TYPE_SCORES[ext] = 25
-for ext in ['.iso', '.img']:
-    TYPE_SCORES[ext] = 20
-for ext in ['.tmp', '.part', '.crdownload']:
-    TYPE_SCORES[ext] = 10
-for ext in ['.wav', '.psd', '.fbx']:
-    TYPE_SCORES[ext] = 5
+HOME = os.path.expanduser('~')
+MB = 1024 * 1024
+REGEN_MIN_MB = 100      # regenerable folders (node_modules, venvs, caches) are listed from this size
+INSTALLER_MIN_MB = 20   # installers and partial downloads are listed from this size
+PLUGIN_STALE_DAYS = 365 # plugins not loaded for this long are listed from INSTALLER_MIN_MB
 
-def score_file(f):
-    """Score a file for deletion priority (0-100). Higher = stronger candidate."""
-    # Size score (0-40): logarithmic, 50MB=0, 10GB=40
-    size_mb = f['size'] / (1024 * 1024)
-    size_score = min(40, max(0, (math.log2(size_mb / 50) / math.log2(10240 / 50)) * 40)) if size_mb > 0 else 0
+INSTALLER_EXTS = {'.pkg', '.mpkg', '.dmg', '.iso', '.exe', '.msi', '.deb', '.rpm', '.appimage'}
+PARTIAL_EXTS = {'.part', '.crdownload', '.download', '.tmp'}
+ARCHIVE_EXTS = {'.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz'}
+PLUGIN_EXTS = {'.vst', '.vst3', '.component', '.aaxplugin', '.clap'}
+FORMAT_NAMES = {'.vst': 'VST2', '.vst3': 'VST3', '.component': 'AU', '.aaxplugin': 'AAX', '.clap': 'CLAP'}
+# Folders that are really one thing — sized and listed as a single item, never walked into.
+BUNDLE_EXTS = PLUGIN_EXTS | INSTALLER_EXTS | {
+    '.app', '.bundle', '.framework', '.plugin', '.kext', '.download', '.xcarchive', '.sparsebundle',
+    '.photoslibrary', '.lrlibrary', '.musiclibrary', '.tvlibrary', '.imovielibrary', '.fcpbundle',
+    '.logicx', '.band',
+}
+# Folders a tool rebuilds on demand.
+REGEN_NAMES = {
+    'node_modules', '.next', '.nuxt', '.turbo', '.parcel-cache', 'venv', '.venv', '.tox',
+    '__pycache__', '.pytest_cache', '.mypy_cache', 'DerivedData',
+}
+# Everything under these is cache / temp data.
+REGEN_ROOTS = [os.path.expanduser(p) for p in [
+    '~/Library/Caches', '~/Library/Logs', '~/.cache', '~/.npm', '~/.buildkit-artifact-cache',
+    '~/Library/Developer/Xcode/DerivedData', '~/Library/Developer/Xcode/iOS DeviceSupport',
+    '~/Library/Developer/Xcode/macOS DeviceSupport', '~/Library/Developer/CoreSimulator/Caches',
+    '~/Library/Application Support/Adobe/Common/Media Cache Files',
+]] + ['/Library/Caches', '/Library/Logs', '/Library/Updates', '/private/var/folders']
+TRASH = os.path.join(HOME, '.Trash')
+INBOX_ROOTS = [os.path.join(HOME, 'Downloads'), os.path.join(HOME, 'Desktop')]
+# Under ~/Library but still the user's own documents.
+USER_DOC_ROOTS = [os.path.join(HOME, 'Library', d) for d in ('CloudStorage', 'Mobile Documents')]
+APP_ZONE_ROOTS = ['/Library', '/Applications', '/Users/Shared', '/System', '/opt', '/usr', '/private']
+PLUGIN_ROOTS = ['/Library/Audio/Plug-Ins', os.path.join(HOME, 'Library/Audio/Plug-Ins'),
+                '/Library/Application Support/Avid/Audio/Plug-Ins']
+# How far below each root a folder may be split into separate rows: a folder N levels down
+# is listed whole. Keeps a row one sensible unit (a product, a cache, a download) rather than
+# arbitrary sub-pieces. The longest matching root wins.
+SPLIT_DEPTH = [(r, 1) for r in REGEN_ROOTS + INBOX_ROOTS + [TRASH] if r != '/private/var/folders'] + [(r, 3) for r in PLUGIN_ROOTS] + [
+    ('/private/var/folders', 2), ('/opt', 3), ('/usr/local', 3),
+    ('/Library', 2), ('/Library/Application Support', 2), ('/Applications', 2), ('/Users/Shared', 2),
+] + [(os.path.join(HOME, p), 2) for p in (
+    'Library', 'Library/Application Support', 'Library/Containers', 'Library/Group Containers', 'Applications')]
+DEEP_SCAN_ROOTS = [HOME, '/Applications', '/Library', '/Users/Shared', '/opt', '/usr/local', '/private/var/folders']
 
-    # Type score (0-35): based on file extension
-    name = os.path.basename(f['path']).lower()
-    type_score = 0
-    if name.endswith('.tar.gz'):
-        type_score = TYPE_SCORES['.tar.gz']
+def _under(path, root):
+    return path == root or path.startswith(root + os.sep)
+
+def _under_any(path, roots):
+    return any(_under(path, r) for r in roots)
+
+def _ext(name):
+    return os.path.splitext(name)[1].lower()
+
+def is_user_zone(path):
+    """True where loose files are the user's own documents; False where they belong to an app."""
+    if _under_any(path, USER_DOC_ROOTS): return True
+    if _under(path, HOME):
+        if path == HOME: return True
+        first = path[len(HOME) + 1:].split(os.sep, 1)[0]
+        return not (first.startswith('.') or first in ('Library', 'Applications'))
+    return not _under_any(path, APP_ZONE_ROOTS)
+
+def split_depth(path):
+    """(levels below the governing root, levels allowed) or None where there is no limit."""
+    if _under_any(path, USER_DOC_ROOTS): return None
+    best = None
+    for root, limit in SPLIT_DEPTH:
+        if _under(path, root) and (best is None or len(root) > len(best[0])): best = (root, limit)
+    if best is None:
+        if not _under(path, HOME) or path == HOME or not path[len(HOME) + 1:].startswith('.'): return None
+        best = (HOME, 2)                        # dot-folders in home: ~/.tool/<thing>
+    root, limit = best
+    return (0 if path == root else path[len(root) + 1:].count(os.sep) + 1), limit
+
+def score_tier(score):
+    """2 = obvious delete, 1 = worth a look, 0 = probably keep."""
+    return 2 if score >= 75 else 1 if score >= 45 else 0
+
+def score_item(f):
+    """How safe this is to delete (0-100). Size is deliberately not part of it — Smart sort
+    ranks by tier first, then by size, so the biggest safe deletes come first."""
+    path, kind = f['path'], f['kind']
+    if kind == 'git': return 0
+    if _under(path, TRASH): return 100
+    ext = _ext(path)
+    days = max(0, (time.time() - f['mtime']) / 86400)
+    inbox = _under_any(path, INBOX_ROOTS)
+    if ext in PARTIAL_EXTS:
+        base = 90 if days >= 1 else 30          # under a day old may still be downloading
+    elif kind == 'regen' or _under_any(path, REGEN_ROOTS):
+        base = 85 if days >= 14 else 65         # regenerable, but in active use
+    elif ext in INSTALLER_EXTS:
+        base = 90 if inbox else 70 if is_user_zone(path) else 55
+    elif ext in ARCHIVE_EXTS and kind == 'file':
+        base = 50 if inbox else 35
+        stem = re.sub(r'(\.tar)?\.[^.]+$', '', path)
+        if os.path.isdir(stem): base += 25      # already extracted next to it
+    elif not is_user_zone(path):
+        base = 10                               # app-owned content: only staleness argues for deleting
+    elif inbox:
+        base = 35
     else:
-        ext = os.path.splitext(name)[1]
-        type_score = TYPE_SCORES.get(ext, 0)
+        base = 20
+    if f.get('repeat') and not f.get('group_newest'): base += 25
+    if f.get('twin'): base += 25
+    # Staleness (0-40): nothing for the first month, full after two years untouched.
+    stale = 0 if f.get('unknown') else min(40, max(0, (days - 30) / 700 * 40))
+    return min(100, base + stale)
 
-    # Age score (0-25): linear, 0 at today, 25 at 1+ year old
-    age_days = (time.time() - f['mtime']) / 86400
-    age_score = min(25, (age_days / 365) * 25)
+def item_label(f):
+    if f.get('repeat'): return '[NEWEST]' if f.get('group_newest') else '[REPEAT]'
+    kind = f['kind']
+    if kind == 'bundle':
+        ext = _ext(f['path'])
+        return '[APP]' if ext == '.app' else '[PLUGIN]' if ext in PLUGIN_EXTS else '[BUNDLE]'
+    # Rebuildable folders (node_modules, venvs) and real cache folders read the same to the user.
+    if kind == 'regen' or (kind == 'dir' and _under_any(f['path'], REGEN_ROOTS)): return '[CACHE]'
+    return {'file': '[FILE]', 'dir': '[DIR]', 'git': '[GIT]', 'loose': '[LOOSE]'}[kind]
 
-    return size_score + type_score + age_score
+def format_idle(f):
+    if f.get('unknown'): return '?'
+    ts = f['mtime']
+    days = max(0, (time.time() - ts) / 86400)
+    if days < 1: return 'today'
+    if days < 60: return f"{days:.0f}d"
+    if days < 365: return f"{days / 30.4:.0f}mo"
+    return f"{days / 365:.1f}y"
 
-LIBRARY_DIRS_DEEP = ['Caches', 'Application Support', 'Messages', 'Developer', 'Containers']
+CLOUD_ROOT = os.path.join(HOME, 'Library', 'CloudStorage')
+SF_DATALESS = 0x40000000   # online-only cloud folder: listing it would download it
 
-def find_files(directories, threshold_mb, library_dirs=None, hidden=None):
-    threshold_bytes, repeat_min = threshold_mb * 1024 * 1024, REPEAT_MIN_MB * 1024 * 1024
-    big_files, potential_repeats = [], defaultdict(list)
-    hidden = hidden or set()
-    home = os.path.expanduser('~')
-    lib_allowlist = library_dirs if library_dirs is not None else ['Caches', 'Application Support']
-    print(f"\n{BLUE}Scanning...{ENDC}")
+def _entries(path):
+    """scandir that gives up quietly on unreadable or stalled (cloud) folders."""
+    try:
+        with os.scandir(path) as it:
+            yield from it
+    except OSError:
+        return
+
+class Scanner:
+    """Sizes whole directory trees, then reports the deepest thing worth acting on:
+    big files, bundles (apps, plugins), regenerable folders, and folders that are big
+    only in aggregate. What is left over in a folder is reported as one [LOOSE] row."""
+
+    def __init__(self, threshold_mb, hidden):
+        self.T = threshold_mb * MB
+        self.regen_min = min(self.T, REGEN_MIN_MB * MB)
+        self.repeat_min = min(self.T, REPEAT_MIN_MB * MB)
+        self.inst_min = min(self.T, INSTALLER_MIN_MB * MB)
+        self.hidden = hidden or set()
+        self.items, self.repeats = [], defaultdict(list)
+        self.count = self.shown = 0
+        self.dev = None
+
+    def _tick(self, n):
+        self.count += n
+        if self.count - self.shown >= 20000:
+            self.shown = self.count
+            sys.stdout.write(f"\r{BLUE}Scanning...{ENDC} {self.count:,} files"); sys.stdout.flush()
+
+    def _dir_kind(self, name, parent):
+        if name == '.git': return 'git'
+        if _ext(name) in BUNDLE_EXTS: return 'bundle'
+        if name in REGEN_NAMES: return 'regen'
+        if name == 'target' and os.path.exists(os.path.join(parent, 'Cargo.toml')): return 'regen'
+        return 'dir'
+
+    def _sum(self, path):
+        """Total size and last-used time of a tree we will not look inside. If it has executables
+        (an app or plugin), last used is when one was last loaded: loading maps the binary, which
+        macOS records as an access. Other files' access times are bumped by indexing sweeps, so
+        everything else falls back to last modified / arrived."""
+        size, used, loaded, n, stack = 0, 0.0, 0.0, 0, [path]
+        while stack:
+            folder = stack.pop()
+            binaries = os.path.basename(folder) == 'MacOS'
+            for e in _entries(folder):
+                try: st = e.stat(follow_symlinks=False)
+                except OSError: continue
+                if stat.S_ISDIR(st.st_mode):
+                    if st.st_dev == self.dev and not st.st_flags & SF_DATALESS: stack.append(e.path)
+                elif stat.S_ISREG(st.st_mode):
+                    size += st.st_blocks * 512; n += 1
+                    used = max(used, st.st_mtime, st.st_ctime)
+                    if binaries: loaded = max(loaded, st.st_atime, st.st_mtime, st.st_birthtime)
+        self._tick(n)
+        return size, loaded or used
+
+    def _walk(self, path):
+        node = {'path': path, 'kind': 'dir', 'size': 0, 'used': 0.0, 'dirs': [], 'files': []}
+        n, inbox = 0, path in INBOX_ROOTS
+        for e in _entries(path):
+            if e.path in self.hidden: continue
+            try: st = e.stat(follow_symlinks=False)
+            except OSError: continue
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev != self.dev or st.st_flags & SF_DATALESS: continue   # other volume / online-only
+                if path == CLOUD_ROOT and e.name.startswith('GoogleDrive'): continue    # streamed over the network; its local cache lives in Application Support
+                kind = self._dir_kind(e.name, path)
+                if kind == 'dir':
+                    child = self._walk(e.path)
+                else:
+                    size, used = self._sum(e.path)
+                    child = {'path': e.path, 'kind': kind, 'size': size, 'used': used}
+                node['size'] += child['size']; node['used'] = max(node['used'], child['used'])
+                if child['size'] >= self.inst_min: node['dirs'].append(child)
+            elif stat.S_ISREG(st.st_mode):
+                size = st.st_blocks * 512               # space actually on disk
+                used = max(st.st_mtime, st.st_ctime)        # modified, or landed on this disk
+                node['size'] += size; node['used'] = max(node['used'], used); n += 1
+                if size >= self.repeat_min or (size >= self.inst_min and (inbox or _ext(e.name) in INSTALLER_EXTS | PARTIAL_EXTS)):
+                    node['files'].append((e.name, size, used))
+        self._tick(n)
+        return node
+
+    def _file_listed(self, name, size):
+        return size >= self.T or _ext(name) in INSTALLER_EXTS | PARTIAL_EXTS
+
+    def _special_listed(self, c):
+        ext = _ext(c['path'])
+        if ext in INSTALLER_EXTS | PARTIAL_EXTS: return True
+        if ext in PLUGIN_EXTS and c['size'] >= self.inst_min and time.time() - c['used'] >= PLUGIN_STALE_DAYS * 86400:
+            return True                         # small, but nothing has loaded it in a year
+        return c['size'] >= (self.regen_min if c['kind'] == 'regen' else self.T)
+
+    def _has_parts(self, node):
+        """True if something inside this folder gets its own row, so the folder is opened up
+        rather than listed whole. Big loose files only count where files are the user's own."""
+        if 'parts' not in node:
+            user = is_user_zone(node['path'])
+            node['parts'] = (
+                any(_ext(n) in INSTALLER_EXTS | PARTIAL_EXTS or (user and s >= self.T) for n, s, _ in node['files'])
+                or any(self._special_listed(c) if c['kind'] != 'dir' else (c['size'] >= self.T or self._has_parts(c))
+                       for c in node['dirs']))
+        return node['parts']
+
+    def _add(self, path, size, used, kind):
+        self.items.append({'path': path, 'size': size, 'mtime': used, 'kind': kind})
+
+    def _emit_specials(self, node):
+        """Inside a folder listed whole, still surface the obvious deletes: installers and regenerable folders."""
+        for name, size, used in node['files']:
+            if _ext(name) in INSTALLER_EXTS | PARTIAL_EXTS: self._add(os.path.join(node['path'], name), size, used, 'file')
+        for c in node['dirs']:
+            if c['kind'] == 'dir':
+                if self._has_parts(c): self._emit_specials(c)
+            elif c['kind'] == 'regen' and c['size'] >= self.regen_min or _ext(c['path']) in INSTALLER_EXTS | PARTIAL_EXTS:
+                self._add(c['path'], c['size'], c['used'], c['kind'])
+
+    def _emit(self, node, slack=0):
+        path, reported = node['path'], 0
+        user, inbox = is_user_zone(path), path in INBOX_ROOTS
+        for name, size, used in node['files']:
+            item = {'path': os.path.join(path, name), 'size': size, 'mtime': used, 'kind': 'file'}
+            # Loose files sitting directly in Downloads/Desktop are listed from 20 MB: that is the clutter.
+            if self._file_listed(name, size) or inbox:
+                self.items.append(item); reported += size; item['listed'] = True
+            if user and self.repeat_min <= size < self.T:
+                key = re.sub(r'[_.-]v?\d+|\d{4}[-._]\d{2}[-._]\d{2}|copy|final|\(\d+\)', '', name.lower()).strip()
+                self.repeats[(path, key)].append(item)
+        for c in node['dirs']:
+            if c['kind'] != 'dir':
+                if self._special_listed(c):
+                    self._add(c['path'], c['size'], c['used'], c['kind']); reported += c['size']
+                continue
+            # A folder that is ~all of its parent is just a wrapper: stepping into it is free.
+            child_slack = slack + (1 if c['size'] >= 0.9 * node['size'] else 0)
+            depth = split_depth(c['path'])
+            whole = depth is not None and depth[0] - (child_slack if depth[1] > 1 else 0) >= depth[1]
+            if not whole and self._has_parts(c):
+                self._emit(c, child_slack); reported += c['size']
+                continue
+            if c['size'] >= self.T:
+                self._add(c['path'], c['size'], c['used'], 'dir'); reported += c['size']
+            if whole and self._has_parts(c) and not _under_any(c['path'], REGEN_ROOTS + [TRASH]):
+                self._emit_specials(c)
+        if node['size'] - reported >= self.T:
+            self._add(path, node['size'] - reported, node['used'], 'loose')
+
+    def scan(self, root):
+        try: self.dev = os.lstat(root).st_dev
+        except OSError: return
+        self._emit(self._walk(root))
+
+def plugin_last_loaded():
+    """Plugin name -> {format: last time a host loaded (or scanned) it}.
+    Loading a plugin maps its binary, which is the one read macOS records an access time for."""
+    loaded = {}
+    for root in PLUGIN_ROOTS:
+        for dirpath, dirs, _ in os.walk(root):
+            for d in [d for d in dirs if _ext(d) in PLUGIN_EXTS]:
+                dirs.remove(d)
+                try: t = max((max(st.st_atime, st.st_mtime, st.st_birthtime) for st in (e.stat() for e in os.scandir(os.path.join(dirpath, d, 'Contents', 'MacOS')))), default=0)
+                except OSError: continue
+                key = re.sub(r'[^a-z0-9]', '', os.path.splitext(d)[0].lower())
+                formats = loaded.setdefault(key, {})
+                formats[_ext(d)] = max(formats.get(_ext(d), 0), t)
+    return loaded
+
+def find_files(directories, threshold_mb, hidden=None):
+    print(f"\n{BLUE}Scanning...{ENDC}", end='', flush=True)
+    sys.setrecursionlimit(10000)
+    scanner = Scanner(threshold_mb, hidden)
     for directory in directories:
-        directory = os.path.abspath(directory)
-        if not os.path.exists(directory): continue
-        for root, dirs, files in os.walk(directory, topdown=True):
-            if root == home:
-                dirs[:] = [d for d in dirs if d in {'Downloads', 'Movies', 'Desktop', 'Documents', 'Library', 'Music', 'Pictures'} or not d.startswith('.')]
-            if root == os.path.join(home, 'Library'): dirs[:] = [d for d in dirs if d in lib_allowlist]
-            if 'node_modules' in dirs: dirs.remove('node_modules')
-            if '.git' in dirs: dirs.remove('.git')
-            for name in files:
-                path = os.path.join(root, name)
-                try:
-                    if not os.path.islink(path) and path not in hidden:
-                        size = os.path.getsize(path)
-                        if size >= threshold_bytes: big_files.append({'path': path, 'size': size, 'mtime': os.path.getmtime(path), 'type': 'BIG'})
-                        elif size >= repeat_min: potential_repeats[(root, re.sub(r'[_.-]v?\d+|\d{4}[-._]\d{2}[-._]\d{2}|copy|final|\(\d+\)', '', name.lower()).strip())].append({'path': path, 'size': size, 'mtime': os.path.getmtime(path)})
-                except: continue
-    # Score and sort big files by smart ranking
-    for f in big_files:
-        f['score'] = score_file(f)
-    final_list = sorted(big_files, key=lambda x: x['score'], reverse=True)
-    # Repeats appended after, sorted by group total size
-    for group in sorted([sorted(g, key=lambda x: x['mtime'], reverse=True) for g in potential_repeats.values() if len(g) >= 2], key=lambda g: sum(i['size'] for i in g), reverse=True):
+        scanner.scan(os.path.abspath(directory))
+    items = scanner.items
+    for group in scanner.repeats.values():
+        if len(group) < 2: continue
+        group.sort(key=lambda x: x['mtime'], reverse=True)
         for i, f in enumerate(group):
-            f['type'] = 'REPEAT'; f['group_newest'] = (i == 0); f['score'] = score_file(f)
-            final_list.append(f)
-    return final_list
+            f['repeat'] = True; f['group_newest'] = (i == 0)
+            if not f.get('listed'): items.append(f)
+    # App-owned content (sample libraries, support folders) has no usage signal of its own:
+    # hosts read samples without leaving a trace. Borrow the last-loaded time of the plugin the
+    # folder is named after (it or a parent folder); otherwise usage is unknown, not "stale".
+    content = [f for f in items if f['kind'] in ('file', 'dir', 'loose') and not is_user_zone(f['path'])
+               and not _under_any(f['path'], REGEN_ROOTS + [TRASH]) and _ext(f['path']) not in INSTALLER_EXTS | PARTIAL_EXTS]
+    plugins = [f for f in items if f['kind'] == 'bundle' and _ext(f['path']) in PLUGIN_EXTS]
+    loaded = plugin_last_loaded() if content or plugins else {}
+    # A plugin format that sits idle while another format of the same plugin gets loaded is
+    # the redundant copy (e.g. the AU of something you only ever open as VST3).
+    for f in plugins:
+        ext = _ext(f['path'])
+        key = re.sub(r'[^a-z0-9]', '', os.path.basename(f['path'])[:-len(ext)].lower())
+        others = {e: t for e, t in loaded.get(key, {}).items() if e != ext}
+        if not others: continue
+        twin = max(others, key=others.get)
+        if others[twin] - f['mtime'] >= PLUGIN_STALE_DAYS * 86400:
+            f['twin'] = True
+            f['note'] = f"{FORMAT_NAMES[twin]} loaded {format_idle({'mtime': others[twin]})}" + ('' if time.time() - others[twin] < 86400 else ' ago')
+    for f in content:
+        parts = f['path'].split(os.sep)[-3:] if f['kind'] != 'file' else f['path'].split(os.sep)[-4:-1]
+        keys = [re.sub(r'[^a-z0-9]', '', p.lower()) for p in reversed(parts)]
+        match = next((max(loaded[k].values()) for k in keys if len(k) >= 4 and k in loaded), None)
+        if match is None: f['unknown'] = True
+        else: f['mtime'] = max(f['mtime'], match)
+    for f in items:
+        f['mtime'] = min(time.time(), f['mtime'])
+        f['score'] = score_item(f)
+        f['label'] = item_label(f)
+    return items
 
 def show_menu_option(number, name, description, selected):
     pointer = f"{CYAN}➤ " if selected else "  "
@@ -194,11 +471,18 @@ def show_menu_option(number, name, description, selected):
     print(f"{pointer}{color}{number}. {name:<14}{NC} {description}")
 
 SORT_MODES = [
-    ('Smart',  lambda f: f.get('score', 0)),
+    ('Smart',  lambda f: (score_tier(f['score']), f['size'])),
     ('Size',   lambda f: f['size']),
-    ('Oldest', lambda f: -f['mtime']),
-    ('Newest', lambda f: f['mtime']),
+    ('Score',  lambda f: f['score']),
+    ('Idle',   lambda f: -f['mtime']),
 ]
+
+def delete_item(f):
+    if f['kind'] in ('loose', 'git'): raise OSError('not deletable as a unit')
+    if not os.access(os.path.dirname(f['path']), os.W_OK):
+        raise PermissionError(f['path'])       # refuse up front rather than empty a folder we can't remove
+    if os.path.isdir(f['path']) and not os.path.islink(f['path']): shutil.rmtree(f['path'])
+    else: os.remove(f['path'])
 
 def results_view(files):
     if not files: print(f"\n✔ No issues found."); getch(); return
@@ -208,17 +492,23 @@ def results_view(files):
     files.sort(key=SORT_MODES[sort_idx][1], reverse=True)
     while True:
         print_big_clean_header()
-        visible = os.get_terminal_size().lines - 11  # header ~8 lines + footer 3 lines
+        visible = os.get_terminal_size().lines - 13  # header ~8 lines + summary 2 lines + footer 3 lines
         visible = max(visible, 5)
         half = visible // 2
         start = max(0, min(idx - half, len(files) - visible))
         end = min(len(files), start + visible)
         term_width = os.get_terminal_size().columns
+        obvious = sum(f['size'] for f in files if score_tier(f['score']) == 2 and not f.get('group_newest'))
+        likely = sum(f['size'] for f in files if score_tier(f['score']) == 1 and not f.get('group_newest'))
+        print(f"{RED}Obvious: {format_size(obvious)}{ENDC}   {YELLOW}Worth a look: {format_size(likely)}{ENDC}")
+        print(f"{GRAY}            safe       size   idle{ENDC}")
         for i in range(start, end):
             f = files[i]; path = f['path'].replace(os.path.expanduser('~'), '~')
-            label = "[BIG]" if f['type'] == 'BIG' else ("[NEWEST]" if f.get('group_newest') else "[REPEAT]")
-            score = f.get('score', 0)
-            score_color = RED if score >= 60 else YELLOW if score >= 35 else GRAY
+            if f['kind'] == 'loose': path += '  (everything else in here)'
+            if f.get('note'): path += f"  ({f['note']})"
+            label = f"{f['label']:<8}"
+            score = f['score']
+            score_color = (RED, YELLOW, GRAY)[2 - score_tier(score)]
             is_selected = i in selected
             if i == idx:
                 marker = f"{PINK}➤ " if not is_selected else f"{YELLOW}◉ "
@@ -226,8 +516,8 @@ def results_view(files):
             else:
                 marker = f"  " if not is_selected else f"{YELLOW}● {ENDC}"
                 color = ENDC if not is_selected else YELLOW
-            # Visible prefix: "➤ [REPEAT]  999pt    999.99 MB  │  "
-            prefix_len = 2 + len(label) + 6 + 12 + 5  # marker + label + score field + size field + " │  "
+            # Visible prefix: "➤ [REPEAT]  999pt    999.99 MB  12mo  │  "
+            prefix_len = 2 + len(label) + 7 + 11 + 7 + 5  # marker + label + score + size + idle + " │  "
             max_path = term_width - prefix_len
             if max_path > 0 and len(path) > max_path:
                 # Middle-truncate: keep start + end, prioritize the filename
@@ -235,7 +525,7 @@ def results_view(files):
                 keep_start = max_path - keep_end - 1  # 1 for …
                 if keep_start < 1: keep_start, keep_end = 1, max_path - 2
                 path = path[:keep_start] + '…' + path[-keep_end:]
-            print(f"{marker}{color}{label} {score_color}{score:4.0f}pt{ENDC} {color}{format_size(f['size']):>10}  │  {path}{ENDC}")
+            print(f"{marker}{color}{label} {score_color}{score:4.0f}pt{ENDC} {color}{format_size(f['size']):>10} {format_idle(f):>6}  │  {path}{ENDC}")
         print(f"\n{BLUE}───────────────────────────────────────────────────────────────────────{ENDC}")
         saved = f"  {GREEN}{BOLD}Saved: {format_size(total_saved)}{ENDC}" if total_saved > 0 else ""
         sel_info = f"  {YELLOW}{len(selected)} selected ({format_size(sum(files[i]['size'] for i in selected))}){ENDC}" if selected else ""
@@ -257,7 +547,7 @@ def results_view(files):
         elif key.lower() == 'h':
             targets = sorted(selected, reverse=True) if selected else [idx]
             count = len(targets)
-            print(f"\n{YELLOW}Hide {count} file{'s' if count > 1 else ''} from future results? (y/n){NC} ", end='', flush=True)
+            print(f"\n{YELLOW}Hide {count} item{'s' if count > 1 else ''} from future results? (y/n){NC} ", end='', flush=True)
             if getch().lower() == 'y':
                 add_hidden([files[i]['path'] for i in targets])
                 for i in targets:
@@ -267,22 +557,38 @@ def results_view(files):
                 if not files: return
         elif key.lower() == 'd':
             targets = sorted(selected, reverse=True) if selected else [idx]
+            if any(files[i]['kind'] in ('loose', 'git') for i in targets):
+                print(f"\n{YELLOW}[LOOSE] and [GIT] rows can't be deleted from here — press O to open the folder. Press any key{NC} ", end='', flush=True)
+                getch(); continue
             count = len(targets)
             total_size = sum(files[i]['size'] for i in targets)
-            print(f"\n{YELLOW}Delete {count} file{'s' if count > 1 else ''} ({format_size(total_size)})? (y/n){NC} ", end='', flush=True)
+            folders = sum(1 for i in targets if files[i]['kind'] != 'file')
+            what = f"{count} item{'s' if count > 1 else ''}" + (f", {folders} of them whole folders" if folders and count > 1 else " (a whole folder)" if folders else "")
+            print(f"\n{YELLOW}Permanently delete {what} ({format_size(total_size)})? (y/n){NC} ", end='', flush=True)
             if getch().lower() == 'y':
-                failed = 0
+                print(f"y\n{GRAY}Deleting...{NC}", flush=True)   # instant feedback: a big folder can take seconds
+                failed, need_admin = 0, []
                 for i in targets:  # descending order, so pops don't shift pending indices
                     try:
-                        os.remove(files[i]['path'])
+                        delete_item(files[i])
                         total_saved += files[i]['size']
                         files.pop(i)
+                    except PermissionError:
+                        need_admin.append(files[i])
                     except OSError:
                         failed += 1
+                if need_admin:
+                    print(f"\n{YELLOW}{len(need_admin)} item{'s' if len(need_admin) > 1 else ''} in system folders need{'s' if len(need_admin) == 1 else ''} admin rights. Delete with sudo? (y/n){NC} ", end='', flush=True)
+                    if getch().lower() == 'y':
+                        print()
+                        subprocess.run(['sudo', 'rm', '-rf', '--'] + [f['path'] for f in need_admin])
+                    for f in need_admin:
+                        if os.path.lexists(f['path']): failed += 1
+                        else: total_saved += f['size']; files.remove(f)
                 selected.clear()
                 idx = min(idx, len(files) - 1) if files else 0
                 if failed:
-                    print(f"\n{YELLOW}{failed} file{'s' if failed > 1 else ''} could not be deleted (kept in list) — press any key{NC} ", end='', flush=True)
+                    print(f"\n{YELLOW}{failed} item{'s' if failed > 1 else ''} could not be deleted (kept in list). Press any key{NC} ", end='', flush=True)
                     getch()
                 if not files: return
 
@@ -332,9 +638,9 @@ def big_clean_submenu():
         hidden = load_hidden()
         hidden_desc = f"Manage hidden paths ({len(hidden)} hidden)" if hidden else "Manage hidden paths (none)"
         options = [
-            ("Quick Scan", "Downloads, Desktop, Movies, Documents, Caches"),
+            ("Quick Scan", "Downloads, Desktop, Movies, Documents, Caches, Trash"),
             ("Current Dir", "Scan current working directory"),
-            ("Deep Scan", "Full home directory scan"),
+            ("Deep Scan", "Everything: home, /Library, /Applications, /Users/Shared, temp"),
             ("Threshold", f"Set minimum size ({THRESHOLD_MB} MB)"),
             ("Hidden Files", hidden_desc),
         ]
@@ -360,14 +666,14 @@ def big_clean_submenu():
             if idx == 0:
                 quick_dirs = [os.path.expanduser(p) for p in [
                     '~/Downloads', '~/Desktop', '~/Movies', '~/Documents',
-                    '~/Library/Caches',
+                    '~/Library/Caches', '~/.Trash',
                     '~/Library/Application Support/Adobe/Common/Media Cache Files',
                 ]]
                 results_view(find_files(quick_dirs, THRESHOLD_MB, hidden=hidden))
             elif idx == 1:
                 results_view(find_files(['.'], THRESHOLD_MB, hidden=hidden))
             else:
-                results_view(find_files([os.path.expanduser('~')], THRESHOLD_MB, library_dirs=LIBRARY_DIRS_DEEP, hidden=hidden))
+                results_view(find_files(DEEP_SCAN_ROOTS, THRESHOLD_MB, hidden=hidden))
 
 # ============================================================================
 # MEMORY HOGS — find and kill heavy / forgotten processes
