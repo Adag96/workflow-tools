@@ -169,3 +169,10 @@ Each lesson follows this structure:
 - **What happened**: Blitzit got tiled again despite its `manage=off` rule. Blitzit is a login item and launched 18s before yabai, so its window already existed when yabairc ran.
 - **Root cause**: `yabai -m rule --add` only affects windows created after the rule is added.
 - **Rule**: yabairc runs `yabai -m rule --apply` (no args = all rules) right after the rule block. Any new rule added above it covers windows already open at startup.
+
+### big-cleaner: "last used" on macOS — trust access times only on executables
+- **Date**: 2026-12-09
+- **Category**: Workflow
+- **What happened**: Reworking big-cleaner's scoring, every sample library showed "used 1 day ago" and every AU plugin "9 months ago", regardless of real use. A Deep Scan also hung on Google Drive.
+- **Root cause**: On APFS, `read()` does not update atime but `mmap` does. Loading a plugin/app maps its binary (real signal); ordinary files' atimes get bumped in bulk by indexing sweeps (noise), and ctime gets bumped in bulk by installers/migrations. Samples are `read()`, so content folders carry no usage trace at all. Birthtime is restored by Archive Utility, so it isn't "date added". Spotlight's `kMDItemLastUsedDate` is unavailable when the index is broken (it is when the disk is full). Google Drive's streamed mount is not flagged dataless, so walking it hits the network.
+- **Rule**: Idle time = binary atime (`Contents/MacOS/*`) for bundles; mtime/ctime for everything else; a plugin's content folder borrows the plugin's last-loaded time by name, otherwise show "?" and add no staleness. Never score app-owned content as stale from file times. Skip `~/Library/CloudStorage/GoogleDrive-*` and `SF_DATALESS` dirs in any disk walk. Plugin atime also moves on a host rescan, so it means "not loaded *or scanned* since" — a safe upper bound only.
